@@ -1,0 +1,18 @@
+# Binaries
+*.exe
+*.test
+*.out
+
+# Go workspace
+go.work
+go.work.sum
+
+# OS / editor
+.DS_Store
+*.swp
+
+# local go build cache (GOCACHE)
+.cache/
+
+# local planning notes
+.ai-cache/
