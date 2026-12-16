@@ -81,7 +81,20 @@ func (c *Client) postForm(ctx context.Context, endpoint string, form url.Values,
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	return c.do(req, out)
+	return c.send(c.withoutRedirects(), req, out)
+}
+
+// ErrRedirected: an endpoint that takes credentials answered with a redirect.
+var ErrRedirected = errors.New("the identity provider redirected a request that carries credentials")
+
+// withoutRedirects is the HTTP client for requests whose body is a secret.
+// net/http replays the body of a POST on a 307 or 308, so following one would
+// hand a refresh token, a device code or an authorization code to whatever
+// host the redirect names.
+func (c *Client) withoutRedirects() *http.Client {
+	strict := *c.httpClient()
+	strict.CheckRedirect = func(*http.Request, []*http.Request) error { return ErrRedirected }
+	return &strict
 }
 
 // do sends the request and decodes the response, turning an OAuth error
@@ -89,7 +102,11 @@ func (c *Client) postForm(ctx context.Context, endpoint string, form url.Values,
 // 400 and 200 for authorization_pending in practice. A nil out accepts any
 // successful body, for endpoints such as revocation that return none.
 func (c *Client) do(req *http.Request, out any) error {
-	resp, err := c.httpClient().Do(req)
+	return c.send(c.httpClient(), req, out)
+}
+
+func (c *Client) send(client *http.Client, req *http.Request, out any) error {
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

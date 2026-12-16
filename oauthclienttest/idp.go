@@ -36,6 +36,12 @@ type IDP struct {
 	// discovery, standing in for a provider that does not offer it.
 	OmitDeviceEndpoint    bool
 	OmitAuthorizeEndpoint bool
+	// OmitDiscovery answers the discovery request with 404, standing in for a
+	// provider that publishes no OpenID configuration.
+	OmitDiscovery bool
+	// RedirectTokenTo, when set, makes the token endpoint answer with a 307
+	// to that URL, which an HTTP client replays the request body to.
+	RedirectTokenTo string
 	// AdvertisedIssuer, when set, is the issuer discovery claims instead of
 	// the server's own URL.
 	AdvertisedIssuer string
@@ -100,6 +106,13 @@ func New(t *testing.T) *IDP {
 	})
 	mux.HandleFunc("/authorize", idp.authorize)
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		idp.mu.Lock()
+		redirect := idp.RedirectTokenTo
+		idp.mu.Unlock()
+		if redirect != "" {
+			http.Redirect(w, r, redirect, http.StatusTemporaryRedirect)
+			return
+		}
 		idp.token(w, readForm(t, r))
 	})
 
@@ -123,9 +136,20 @@ func (i *IDP) RefreshCount() int {
 	return i.Refreshes
 }
 
-func (i *IDP) discovery(w http.ResponseWriter, _ *http.Request) {
+// TokenEndpoint is the provider's token endpoint, for a caller configuring
+// the provider by hand instead of discovering it.
+func (i *IDP) TokenEndpoint() string { return i.server.URL + "/token" }
+
+// AuthorizeEndpoint is the provider's authorization endpoint.
+func (i *IDP) AuthorizeEndpoint() string { return i.server.URL + "/authorize" }
+
+func (i *IDP) discovery(w http.ResponseWriter, r *http.Request) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.OmitDiscovery {
+		http.NotFound(w, r)
+		return
+	}
 	issuer := i.server.URL
 	if i.AdvertisedIssuer != "" {
 		issuer = i.AdvertisedIssuer

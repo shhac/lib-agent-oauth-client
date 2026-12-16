@@ -25,6 +25,10 @@ invocations.
   promoted method would drop the embedder's fields) and never rename a tag.
 - **Server side lives elsewhere.** Authorization-server work (pairing, minting,
   validating) is `lib-agent-oauth-server`, not here.
+- **Requests that carry a credential never follow a redirect** (`postForm`);
+  only the discovery GET uses the caller's redirect policy.
+- **A stored session is written only under the refresh lock**: logins and
+  logouts go through `TokenSource.Save` / `Delete`.
 - Tokens never reach an error message, a log line or a page.
 
 ## Build, test, verify

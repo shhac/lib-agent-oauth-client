@@ -36,16 +36,29 @@ code, _ := cb.Wait(ctx, req, 5*time.Minute)
 token, _ := c.ExchangeCode(ctx, provider, req, code)
 
 store := oauthclient.KeyringStore{Keyring: keyring.New("app.example.agent-foo"), Account: "session:corp"}
-_ = store.Save(oauthclient.NewSession(provider.Issuer, clientID, token))
+src := oauthclient.TokenSource{Store: store, Client: c, LockPath: lockPath}
+_ = src.Save(ctx, oauthclient.NewSession(provider.Issuer, clientID, token)) // logout: src.Delete(ctx)
 
 // Every other command:
-src := oauthclient.TokenSource{Store: store, Client: c, LockPath: lockPath}
 accessToken, err := src.Token(ctx) // ErrSessionExpired / ErrNoSession → "run agent-foo login"
 ```
 
 The device grant (`StartDeviceAuth` + `PollForToken`) is there too, for hosts
 with no browser, when the provider offers it (JumpCloud does not; then
 `CodeFromRedirectURL` takes a redirect URL the person pastes back).
+
+A provider with no discovery document is configured by hand, and its session
+remembers where to refresh:
+
+```go
+provider := oauthclient.Provider{
+	Issuer:                "https://auth.example.com",
+	AuthorizationEndpoint: "https://auth.example.com/oauth/authorize",
+	TokenEndpoint:         "https://auth.example.com/oauth/token",
+}
+// ... same login as above ...
+_ = src.Save(ctx, provider.NewSession(clientID, token))
+```
 
 ## What it does for you
 
@@ -57,6 +70,12 @@ with no browser, when the provider offers it (JumpCloud does not; then
 - **Locked refresh.** Providers that rotate refresh tokens accept each once;
   `TokenSource` refreshes under a cross-process flock and re-reads inside it,
   so twenty parallel commands make one refresh, not nineteen dead sessions.
+- **Login and logout take the same lock** (`TokenSource.Save` / `Delete`), so
+  a refresh finishing in another process cannot overwrite a new login or bring
+  back a session that was just logged out.
+- **Credentials are never replayed to a redirect.** Requests that carry a
+  code or a refresh token refuse redirects (`ErrRedirected`); an HTTP client
+  would otherwise resend the body on a 307 or 308.
 - **Locked keyring is not "logged out".** `KeyringStore` reports
   `ErrStoreLocked` and never touches a locked store (no unlock prompts).
 - **Bring your own storage.** A tool whose config already holds the

@@ -39,6 +39,11 @@ func (c *Client) exchange(ctx context.Context, p Provider, form url.Values) (Tok
 		RefreshToken string `json:"refresh_token"`
 		ExpiresIn    int    `json:"expires_in"`
 	}
+	// Discovery checks this for the endpoints it reads; a provider built by
+	// hand, or pinned in a stored session, reaches the network only here.
+	if err := requireSecure("token endpoint", p.TokenEndpoint); err != nil {
+		return Token{}, err
+	}
 	if err := c.postForm(ctx, p.TokenEndpoint, form, &body); err != nil {
 		return Token{}, err
 	}
