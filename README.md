@@ -37,7 +37,7 @@ token, _ := c.ExchangeCode(ctx, provider, req, code)
 
 store := oauthclient.KeyringStore{Keyring: keyring.New("app.example.agent-foo"), Account: "session:corp"}
 src := oauthclient.TokenSource{Store: store, Client: c, LockPath: lockPath}
-_ = src.Save(ctx, oauthclient.NewSession(provider.Issuer, clientID, token)) // logout: src.Delete(ctx)
+_ = src.Save(ctx, provider.NewSession(clientID, token)) // logout: src.Delete(ctx)
 
 // Every other command:
 accessToken, err := src.Token(ctx) // ErrSessionExpired / ErrNoSession → "run agent-foo login"
@@ -47,8 +47,8 @@ The device grant (`StartDeviceAuth` + `PollForToken`) is there too, for hosts
 with no browser, when the provider offers it (JumpCloud does not; then
 `CodeFromRedirectURL` takes a redirect URL the person pastes back).
 
-A provider with no discovery document is configured by hand, and its session
-remembers where to refresh:
+A provider with no discovery document is configured by hand. `NewSession`
+notices, and its session remembers where to refresh:
 
 ```go
 provider := oauthclient.Provider{
@@ -72,10 +72,12 @@ _ = src.Save(ctx, provider.NewSession(clientID, token))
   so twenty parallel commands make one refresh, not nineteen dead sessions.
 - **Login and logout take the same lock** (`TokenSource.Save` / `Delete`), so
   a refresh finishing in another process cannot overwrite a new login or bring
-  back a session that was just logged out.
-- **Credentials are never replayed to a redirect.** Requests that carry a
-  code or a refresh token refuse redirects (`ErrRedirected`); an HTTP client
-  would otherwise resend the body on a 307 or 308.
+  back a session that was just logged out. A tool that stores a larger record
+  around the session does its own write inside `TokenSource.Locked`.
+- **One door for credentials.** Every request that carries a code or a
+  refresh token goes to an https (or loopback) endpoint and refuses redirects
+  (`ErrRedirected`); an HTTP client would otherwise resend the body on a 307
+  or 308. This holds for a hand-written `Provider` as much as a discovered one.
 - **Locked keyring is not "logged out".** `KeyringStore` reports
   `ErrStoreLocked` and never touches a locked store (no unlock prompts).
 - **Bring your own storage.** A tool whose config already holds the

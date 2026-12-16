@@ -92,16 +92,16 @@ func (c *Client) PollForToken(
 			return Token{}, err
 		}
 
-		token, err := c.exchange(ctx, p, url.Values{
+		token, err := c.exchange(ctx, p.TokenEndpoint, url.Values{
 			"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
 			"device_code": {auth.DeviceCode},
 			"client_id":   {clientID},
 		})
-		var oauthErr *Error
-		switch {
-		case err == nil:
+		if err == nil {
 			return token, nil
-		case !errors.As(err, &oauthErr):
+		}
+		var oauthErr *Error
+		if !errors.As(err, &oauthErr) {
 			return Token{}, err
 		}
 

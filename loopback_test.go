@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -94,24 +95,14 @@ func TestListenFallsBackAndFailsClearly(t *testing.T) {
 	}
 }
 
-type waitResult struct {
-	code string
-	err  error
-}
-
-func startWait(t *testing.T, timeout time.Duration) (*Callback, AuthCodeRequest, <-chan waitResult) {
+func startWait(t *testing.T, timeout time.Duration) (*Callback, AuthCodeRequest, <-chan callbackResult) {
 	t.Helper()
 	cb, err := Listen(LoopbackConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	req := AuthCodeRequest{Issuer: "https://idp.example", State: "the-state", RedirectURI: cb.RedirectURI()}
-	done := make(chan waitResult, 1)
-	go func() {
-		code, err := cb.Wait(context.Background(), req, timeout)
-		done <- waitResult{code, err}
-	}()
-	return cb, req, done
+	return cb, req, waitAsync(cb, req, timeout)
 }
 
 func hit(t *testing.T, cb *Callback, path string, query url.Values) int {
@@ -129,7 +120,7 @@ func hit(t *testing.T, cb *Callback, path string, query url.Values) int {
 	return resp.StatusCode
 }
 
-func expectStillWaiting(t *testing.T, done <-chan waitResult) {
+func expectStillWaiting(t *testing.T, done <-chan callbackResult) {
 	t.Helper()
 	select {
 	case r := <-done:
@@ -230,16 +221,47 @@ func TestWaitReleasesThePort(t *testing.T) {
 	_ = l.Close()
 }
 
-func TestCodeFromRedirectURL(t *testing.T) {
+// The handler decides which request may end a login, so its cases are checked
+// directly: what each is answered with, and whether it settles the wait.
+func TestRedirectHandler(t *testing.T) {
+	cb := &Callback{path: "/callback", appName: "agent-test"}
 	req := AuthCodeRequest{Issuer: "https://idp.example", State: "the-state"}
-	code, err := CodeFromRedirectURL("http://127.0.0.1:5000/callback?code=abc&state=the-state", req)
-	if err != nil || code != "abc" {
-		t.Fatalf("code = %q, err = %v", code, err)
+
+	tests := []struct {
+		name, method, target string
+		status               int
+		settles              bool
+		code                 string
+	}{
+		{"the redirect", http.MethodGet, "/callback?state=the-state&code=c1", http.StatusOK, true, "c1"},
+		{"another path", http.MethodGet, "/other?state=the-state&code=c1", http.StatusNotFound, false, ""},
+		{"a post", http.MethodPost, "/callback?state=the-state&code=c1", http.StatusNotFound, false, ""},
+		{"no state", http.MethodGet, "/callback?code=c1", http.StatusBadRequest, false, ""},
+		{"another state", http.MethodGet, "/callback?state=guess&code=c1", http.StatusBadRequest, false, ""},
+		{"another state with an error", http.MethodGet, "/callback?state=guess&error=access_denied", http.StatusBadRequest, false, ""},
+		{"the provider refused", http.MethodGet, "/callback?state=the-state&error=access_denied", http.StatusBadRequest, true, ""},
+		{"no code", http.MethodGet, "/callback?state=the-state", http.StatusBadRequest, true, ""},
+		{"another issuer", http.MethodGet, "/callback?state=the-state&code=c1&iss=https%3A%2F%2Fevil.example", http.StatusBadRequest, true, ""},
 	}
-	if _, err := CodeFromRedirectURL("http://127.0.0.1:5000/callback?code=abc&state=other", req); err == nil {
-		t.Error("a pasted redirect with the wrong state was accepted")
-	}
-	if _, err := CodeFromRedirectURL("http://127.0.0.1:5000/callback?code=abc", AuthCodeRequest{}); err == nil {
-		t.Error("an empty expected state matched an absent one")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var settled []callbackResult
+			handler := cb.redirectHandler(req, func(r callbackResult) { settled = append(settled, r) })
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(tt.method, tt.target, nil))
+
+			if recorder.Code != tt.status {
+				t.Errorf("status = %d, want %d", recorder.Code, tt.status)
+			}
+			if (len(settled) == 1) != tt.settles {
+				t.Fatalf("settled %d times, want settles=%v", len(settled), tt.settles)
+			}
+			if !tt.settles {
+				return
+			}
+			if settled[0].code != tt.code || (tt.code == "") != (settled[0].err != nil) {
+				t.Errorf("settled with %+v", settled[0])
+			}
+		})
 	}
 }

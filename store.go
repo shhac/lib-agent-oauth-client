@@ -31,6 +31,9 @@ var (
 type Store interface {
 	// Load returns ErrNoSession when there is none.
 	Load() (Session, error)
+	// Save is called by TokenSource holding the refresh lock, with either a
+	// renewal of what Load last returned or, through TokenSource.Save, a new
+	// login.
 	Save(Session) error
 	// Delete removes the session; deleting one that is not there is not an
 	// error.

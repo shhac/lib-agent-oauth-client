@@ -20,13 +20,16 @@ func newFakeSecrets(status keyring.Status) *fakeSecrets {
 }
 
 func (f *fakeSecrets) Status() keyring.Status { return f.status }
+
 func (f *fakeSecrets) Get(account string) (string, bool) {
 	f.reads++
 	v, ok := f.entries[account]
 	return v, ok
 }
+
 func (f *fakeSecrets) Set(account, secret string) error { f.entries[account] = secret; return nil }
-func (f *fakeSecrets) Delete(account string) error      { delete(f.entries, account); return nil }
+
+func (f *fakeSecrets) Delete(account string) error { delete(f.entries, account); return nil }
 
 var sample = Session{AccessToken: "a", RefreshToken: "r", Issuer: "https://idp.example", ClientID: "cli"}
 

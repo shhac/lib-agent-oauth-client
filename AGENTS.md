@@ -25,10 +25,17 @@ invocations.
   promoted method would drop the embedder's fields) and never rename a tag.
 - **Server side lives elsewhere.** Authorization-server work (pairing, minting,
   validating) is `lib-agent-oauth-server`, not here.
-- **Requests that carry a credential never follow a redirect** (`postForm`);
-  only the discovery GET uses the caller's redirect policy.
-- **A stored session is written only under the refresh lock**: logins and
-  logouts go through `TokenSource.Save` / `Delete`.
+- **`postForm` is the one door for a request that carries a credential.** It
+  requires an https or loopback endpoint and refuses redirects. Never post a
+  code or token any other way; only the discovery GET uses the caller's
+  redirect policy.
+- **A stored session is written only under the refresh lock**:
+  `TokenSource.Locked`, or `Save` / `Delete` built on it.
+- **One way to make a session**: `Provider.NewSession`. It pins the token
+  endpoint unless the `Provider` came from `Discover`.
+- **Tests sit beside what they test** (`device.go` → `device_test.go`); shared
+  fixtures are in `helpers_test.go`; anything asserting flock behaviour is in
+  a `_unix_test.go` file.
 - Tokens never reach an error message, a log line or a page.
 
 ## Build, test, verify

@@ -50,13 +50,18 @@ func (t TokenSource) Session(ctx context.Context) (Session, error) {
 		return Session{}, ErrSessionExpired
 	}
 
-	unlock, err := lockFile(ctx, t.LockPath)
-	if err != nil {
-		return Session{}, err
-	}
-	defer unlock()
+	err = t.Locked(ctx, func() error {
+		s, err = t.renewUnlessRenewed(ctx)
+		return err
+	})
+	return s, err
+}
 
-	s, err = t.Store.Load()
+// renewUnlessRenewed runs under the lock. The session is read again there: a
+// refresh another process just finished is used rather than repeated, and a
+// logout that happened while this waited is honoured rather than undone.
+func (t TokenSource) renewUnlessRenewed(ctx context.Context) (Session, error) {
+	s, err := t.Store.Load()
 	if err != nil {
 		return Session{}, err
 	}
@@ -73,29 +78,31 @@ func (t TokenSource) Session(ctx context.Context) (Session, error) {
 	return renewed, nil
 }
 
-// Save stores the session of a fresh login.
+// Locked runs fn holding the refresh lock, which is how anything but a
+// refresh changes a stored session: a login, a logout, a migration.
 //
-// It waits for the refresh lock. A refresh in flight in another process
-// finishes by saving what it renewed, which without the lock could land after
-// this and put the old login back.
-func (t TokenSource) Save(ctx context.Context, s Session) error {
+// A refresh in flight in another process ends by saving what it renewed.
+// Written outside the lock, a new login could be overwritten by that save, and
+// a logout undone by it. A caller whose stored record is larger than a
+// [Session] does its own write inside fn; Save and Delete are the same thing
+// for a caller whose Store is the whole record.
+func (t TokenSource) Locked(ctx context.Context, fn func() error) error {
 	unlock, err := lockFile(ctx, t.LockPath)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	return t.Store.Save(s)
+	return fn()
 }
 
-// Delete logs out. It waits for the refresh lock for the same reason Save
-// does: a refresh that saved afterwards would bring the session back.
+// Save stores the session of a fresh login, under the refresh lock.
+func (t TokenSource) Save(ctx context.Context, s Session) error {
+	return t.Locked(ctx, func() error { return t.Store.Save(s) })
+}
+
+// Delete logs out, under the refresh lock.
 func (t TokenSource) Delete(ctx context.Context) error {
-	unlock, err := lockFile(ctx, t.LockPath)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return t.Store.Delete()
+	return t.Locked(ctx, t.Store.Delete)
 }
 
 func (t TokenSource) client() *Client {

@@ -21,7 +21,11 @@ type Token struct {
 func (c *Client) Refresh(
 	ctx context.Context, p Provider, clientID, refreshToken string,
 ) (Token, error) {
-	token, err := c.exchange(ctx, p, url.Values{
+	return c.refreshAt(ctx, p.TokenEndpoint, clientID, refreshToken)
+}
+
+func (c *Client) refreshAt(ctx context.Context, tokenEndpoint, clientID, refreshToken string) (Token, error) {
+	token, err := c.exchange(ctx, tokenEndpoint, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refreshToken},
 		"client_id":     {clientID},
@@ -33,18 +37,13 @@ func (c *Client) Refresh(
 	return token, err
 }
 
-func (c *Client) exchange(ctx context.Context, p Provider, form url.Values) (Token, error) {
+func (c *Client) exchange(ctx context.Context, tokenEndpoint string, form url.Values) (Token, error) {
 	var body struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 		ExpiresIn    int    `json:"expires_in"`
 	}
-	// Discovery checks this for the endpoints it reads; a provider built by
-	// hand, or pinned in a stored session, reaches the network only here.
-	if err := requireSecure("token endpoint", p.TokenEndpoint); err != nil {
-		return Token{}, err
-	}
-	if err := c.postForm(ctx, p.TokenEndpoint, form, &body); err != nil {
+	if err := c.postForm(ctx, tokenEndpoint, form, &body); err != nil {
 		return Token{}, err
 	}
 	if body.AccessToken == "" {

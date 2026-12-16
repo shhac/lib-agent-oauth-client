@@ -2,8 +2,6 @@ package oauthclient
 
 import (
 	"context"
-	"crypto/subtle"
-	"errors"
 	"fmt"
 	"html"
 	"net"
@@ -62,10 +60,6 @@ func ParseLoopbackRedirect(raw string) (LoopbackConfig, error) {
 	return LoopbackConfig{Host: u.Hostname(), Ports: []int{port}, Path: path}, nil
 }
 
-func isLoopbackHost(host string) bool {
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
-}
-
 // Callback waits on the loopback interface for the provider's redirect.
 //
 // Listen before building the authorize URL, so the redirect URI carries the
@@ -97,24 +91,13 @@ func Listen(cfg LoopbackConfig) (*Callback, error) {
 	if len(ports) == 0 {
 		ports = []int{0}
 	}
-	primaryHost := "127.0.0.1"
-	if host == "::1" {
-		primaryHost = "::1"
-	}
 
 	var lastErr error
 	for _, port := range ports {
-		primary, err := net.Listen("tcp", net.JoinHostPort(primaryHost, strconv.Itoa(port)))
+		listeners, bound, err := bindLoopback(host, port)
 		if err != nil {
 			lastErr = err
 			continue
-		}
-		bound := primary.Addr().(*net.TCPAddr).Port
-		listeners := []net.Listener{primary}
-		if host == "localhost" {
-			if v6, err := net.Listen("tcp", net.JoinHostPort("::1", strconv.Itoa(bound))); err == nil {
-				listeners = append(listeners, v6)
-			}
 		}
 		redirect := url.URL{Scheme: "http", Host: net.JoinHostPort(host, strconv.Itoa(bound)), Path: path}
 		return &Callback{
@@ -122,6 +105,28 @@ func Listen(cfg LoopbackConfig) (*Callback, error) {
 		}, nil
 	}
 	return nil, fmt.Errorf("no free port for the login redirect (tried %v): %w", ports, lastErr)
+}
+
+// bindLoopback takes one port on the interface host names, returning the port
+// the OS actually gave. The second listener for localhost is best-effort: a
+// host with no IPv6 loopback still logs in over 127.0.0.1.
+func bindLoopback(host string, port int) ([]net.Listener, int, error) {
+	address := "127.0.0.1"
+	if host == "::1" {
+		address = "::1"
+	}
+	primary, err := net.Listen("tcp", net.JoinHostPort(address, strconv.Itoa(port)))
+	if err != nil {
+		return nil, 0, err
+	}
+	bound := primary.Addr().(*net.TCPAddr).Port
+	listeners := []net.Listener{primary}
+	if host == "localhost" {
+		if v6, err := net.Listen("tcp", net.JoinHostPort("::1", strconv.Itoa(bound))); err == nil {
+			listeners = append(listeners, v6)
+		}
+	}
+	return listeners, bound, nil
 }
 
 // RedirectURI is the callback URL to put in the authorization request.
@@ -153,30 +158,7 @@ func (c *Callback) Wait(ctx context.Context, req AuthCodeRequest, timeout time.D
 
 	server := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != c.path || r.Method != http.MethodGet {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Cache-Control", "no-store")
-			q := r.URL.Query()
-			if !stateMatches(q, req.State) {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = fmt.Fprint(w, page(c.appName, "Not this login",
-					"This redirect does not belong to the login in progress."))
-				return
-			}
-			code, err := redirectCode(q, req)
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = fmt.Fprint(w, page(c.appName, "Login failed", err.Error()))
-				settle(callbackResult{err: err})
-				return
-			}
-			_, _ = fmt.Fprint(w, page(c.appName, "Logged in", "You can close this tab and return to the terminal."))
-			settle(callbackResult{code: code})
-		}),
+		Handler:           c.redirectHandler(req, settle),
 	}
 	for _, l := range c.listeners {
 		go func() { _ = server.Serve(l) }()
@@ -200,47 +182,34 @@ func (c *Callback) Wait(ctx context.Context, req AuthCodeRequest, timeout time.D
 	}
 }
 
-// CodeFromRedirectURL reads the code out of a redirect URL a person pasted
-// back, for hosts where the browser cannot reach this process's loopback port
-// (an SSH session, a container) and the provider offers no device grant. The
-// same checks apply as to a live redirect.
-func CodeFromRedirectURL(raw string, req AuthCodeRequest) (string, error) {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return "", fmt.Errorf("reading the pasted redirect URL: %w", err)
-	}
-	q := parsed.Query()
-	if !stateMatches(q, req.State) {
-		return "", errors.New("the pasted redirect does not belong to this login; start the login again")
-	}
-	return redirectCode(q, req)
-}
-
-func stateMatches(q url.Values, state string) bool {
-	return state != "" && subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(state)) == 1
-}
-
-// redirectCode reads a redirect whose state has already been matched.
-//
-// A provider that names itself in the redirect (RFC 9207 iss) must name the
-// issuer the login was started against: a mismatch is a code from somewhere
-// else, the mix-up attack that parameter exists to stop.
-func redirectCode(q url.Values, req AuthCodeRequest) (string, error) {
-	if iss := q.Get("iss"); iss != "" && req.Issuer != "" && !sameIssuer(iss, req.Issuer) {
-		return "", fmt.Errorf("the login redirect came from issuer %q, not %q", iss, req.Issuer)
-	}
-	if providerErr := q.Get("error"); providerErr != "" {
-		oauthErr := &Error{Code: providerErr, Description: q.Get("error_description")}
-		if providerErr == "access_denied" {
-			return "", fmt.Errorf("%w: %w", ErrDenied, oauthErr)
+// redirectHandler answers requests on the loopback port, and calls settle for
+// the one that is this login's redirect — carrying its code, or the
+// provider's refusal. A request without req's state is answered and ignored.
+func (c *Callback) redirectHandler(req AuthCodeRequest, settle func(callbackResult)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != c.path || r.Method != http.MethodGet {
+			http.NotFound(w, r)
+			return
 		}
-		return "", fmt.Errorf("the identity provider refused the login: %w", oauthErr)
-	}
-	code := q.Get("code")
-	if code == "" {
-		return "", errors.New("the login redirect carried no authorization code")
-	}
-	return code, nil
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		q := r.URL.Query()
+		if !stateMatches(q, req.State) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, page(c.appName, "Not this login",
+				"This redirect does not belong to the login in progress."))
+			return
+		}
+		code, err := redirectCode(q, req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, page(c.appName, "Login failed", err.Error()))
+			settle(callbackResult{err: err})
+			return
+		}
+		_, _ = fmt.Fprint(w, page(c.appName, "Logged in", "You can close this tab and return to the terminal."))
+		settle(callbackResult{code: code})
+	})
 }
 
 func page(appName, heading, message string) string {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 )
@@ -18,6 +17,11 @@ type Provider struct {
 	// CodeChallengeMethods is what the provider advertises; empty means it did
 	// not say, which many providers that do support S256 leave out.
 	CodeChallengeMethods []string
+
+	// discovered marks a Provider that Discover returned, as opposed to one a
+	// caller wrote out. NewSession reads it to decide whether a refresh can
+	// find the token endpoint again by itself.
+	discovered bool
 }
 
 // SupportsDevice reports whether the provider offers the device authorization
@@ -54,63 +58,51 @@ func (c *Client) Discover(ctx context.Context, issuer string) (Provider, error) 
 		return Provider{}, fmt.Errorf("building the discovery request for %q: %w", issuer, err)
 	}
 
-	var doc struct {
-		Issuer                        string   `json:"issuer"`
-		AuthorizationEndpoint         string   `json:"authorization_endpoint"`
-		TokenEndpoint                 string   `json:"token_endpoint"`
-		DeviceAuthorizationEndpoint   string   `json:"device_authorization_endpoint"`
-		CodeChallengeMethodsSupported []string `json:"code_challenge_methods_supported"`
-	}
-	if err := c.do(req, &doc); err != nil {
+	var doc discoveryDocument
+	if err := send(c.httpClient(), req, &doc); err != nil {
 		return Provider{}, fmt.Errorf("discovering %q: %w", issuer, err)
 	}
-	if !sameIssuer(doc.Issuer, issuer) {
+	return doc.provider(issuer)
+}
+
+type discoveryDocument struct {
+	Issuer                        string   `json:"issuer"`
+	AuthorizationEndpoint         string   `json:"authorization_endpoint"`
+	TokenEndpoint                 string   `json:"token_endpoint"`
+	DeviceAuthorizationEndpoint   string   `json:"device_authorization_endpoint"`
+	CodeChallengeMethodsSupported []string `json:"code_challenge_methods_supported"`
+}
+
+// provider accepts the document as the description of the issuer it was
+// fetched for, or refuses it.
+func (d discoveryDocument) provider(issuer string) (Provider, error) {
+	if !sameIssuer(d.Issuer, issuer) {
 		return Provider{}, fmt.Errorf(
 			"identity provider %q describes itself as issuer %q; refusing a mismatched discovery document",
-			issuer, doc.Issuer)
+			issuer, d.Issuer)
 	}
-	if doc.TokenEndpoint == "" {
+	if d.TokenEndpoint == "" {
 		return Provider{}, fmt.Errorf("identity provider %q advertises no token endpoint", issuer)
 	}
-	endpoints := map[string]string{
-		"authorization endpoint":        doc.AuthorizationEndpoint,
-		"token endpoint":                doc.TokenEndpoint,
-		"device authorization endpoint": doc.DeviceAuthorizationEndpoint,
+	endpoints := []struct{ name, url string }{
+		{"authorization endpoint", d.AuthorizationEndpoint},
+		{"token endpoint", d.TokenEndpoint},
+		{"device authorization endpoint", d.DeviceAuthorizationEndpoint},
 	}
-	for name, raw := range endpoints {
-		if raw == "" {
+	for _, endpoint := range endpoints {
+		if endpoint.url == "" {
 			continue
 		}
-		if err := requireSecure(name, raw); err != nil {
+		if err := requireSecure(endpoint.name, endpoint.url); err != nil {
 			return Provider{}, fmt.Errorf("identity provider %q: %w", issuer, err)
 		}
 	}
 	return Provider{
-		Issuer:                      doc.Issuer,
-		AuthorizationEndpoint:       doc.AuthorizationEndpoint,
-		TokenEndpoint:               doc.TokenEndpoint,
-		DeviceAuthorizationEndpoint: doc.DeviceAuthorizationEndpoint,
-		CodeChallengeMethods:        doc.CodeChallengeMethodsSupported,
+		Issuer:                      d.Issuer,
+		AuthorizationEndpoint:       d.AuthorizationEndpoint,
+		TokenEndpoint:               d.TokenEndpoint,
+		DeviceAuthorizationEndpoint: d.DeviceAuthorizationEndpoint,
+		CodeChallengeMethods:        d.CodeChallengeMethodsSupported,
+		discovered:                  true,
 	}, nil
-}
-
-func sameIssuer(advertised, requested string) bool {
-	if advertised == "" {
-		return false
-	}
-	return strings.TrimSuffix(advertised, "/") == strings.TrimSuffix(requested, "/")
-}
-
-func requireSecure(name, raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("%s %q: %w", name, raw, err)
-	}
-	if u.Scheme == "https" && u.Host != "" {
-		return nil
-	}
-	if u.Scheme == "http" && isLoopbackHost(u.Hostname()) {
-		return nil
-	}
-	return fmt.Errorf("%s %q must be an https URL", name, raw)
 }

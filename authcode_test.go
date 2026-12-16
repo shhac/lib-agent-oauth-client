@@ -3,11 +3,9 @@ package oauthclient
 import (
 	"context"
 	"errors"
-	"net/http"
 	"net/url"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/shhac/lib-agent-oauth-client/oauthclienttest"
 )
@@ -34,14 +32,6 @@ func TestNewPKCEIsFreshAndInRange(t *testing.T) {
 	}
 	if strings.ContainsAny(a.Verifier, "+/=") {
 		t.Fatalf("verifier %q is not base64url without padding", a.Verifier)
-	}
-}
-
-func testProvider() Provider {
-	return Provider{
-		Issuer:                "https://idp.example",
-		AuthorizationEndpoint: "https://idp.example/authorize?tenant=acme",
-		TokenEndpoint:         "https://idp.example/token",
 	}
 }
 
@@ -117,36 +107,7 @@ func TestAuthCodeLoginEndToEnd(t *testing.T) {
 	client := &Client{HTTP: idp.Client()}
 	ctx := context.Background()
 
-	provider, err := client.Discover(ctx, idp.Issuer())
-	if err != nil {
-		t.Fatal(err)
-	}
-	callback, err := Listen(LoopbackConfig{AppName: "agent-test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, err := provider.NewAuthCodeRequest("cli", callback.RedirectURI(), []string{"openid"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	authorizeURL, err := provider.AuthorizeURL(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	codes := make(chan string, 1)
-	errs := make(chan error, 1)
-	go func() {
-		code, err := callback.Wait(ctx, req, 10*time.Second)
-		codes <- code
-		errs <- err
-	}()
-	browse(t, idp.Client(), authorizeURL, http.StatusOK)
-
-	code, waitErr := <-codes, <-errs
-	if waitErr != nil {
-		t.Fatalf("Wait: %v", waitErr)
-	}
+	provider, req, code := loginCode(t, client, idp, []string{"openid"})
 	token, err := client.ExchangeCode(ctx, provider, req, code)
 	if err != nil {
 		t.Fatalf("ExchangeCode: %v", err)
@@ -165,18 +126,7 @@ func TestExchangeCodeFailsWithTheWrongVerifier(t *testing.T) {
 	idp := oauthclienttest.New(t)
 	client := &Client{HTTP: idp.Client()}
 	ctx := context.Background()
-	provider, _ := client.Discover(ctx, idp.Issuer())
-
-	callback, _ := Listen(LoopbackConfig{})
-	req, _ := provider.NewAuthCodeRequest("cli", callback.RedirectURI(), nil)
-	authorizeURL, _ := provider.AuthorizeURL(req)
-	codes := make(chan string, 1)
-	go func() {
-		code, _ := callback.Wait(ctx, req, 10*time.Second)
-		codes <- code
-	}()
-	browse(t, idp.Client(), authorizeURL, http.StatusOK)
-	code := <-codes
+	provider, req, code := loginCode(t, client, idp, nil)
 
 	forged := req
 	forged.PKCE = PKCEFromVerifier("someone-elses-verifier-that-is-long-enough-to-count")
@@ -193,16 +143,16 @@ func TestExchangeCodeNeedsACode(t *testing.T) {
 	}
 }
 
-// browse follows redirects the way a browser would, from the provider to the
-// loopback listener, and checks where it ended up.
-func browse(t *testing.T, client *http.Client, target string, wantStatus int) {
-	t.Helper()
-	resp, err := client.Get(target)
-	if err != nil {
-		t.Fatalf("GET %s: %v", target, err)
+func TestCodeFromRedirectURL(t *testing.T) {
+	req := AuthCodeRequest{Issuer: "https://idp.example", State: "the-state"}
+	code, err := CodeFromRedirectURL("http://127.0.0.1:5000/callback?code=abc&state=the-state", req)
+	if err != nil || code != "abc" {
+		t.Fatalf("code = %q, err = %v", code, err)
 	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != wantStatus {
-		t.Fatalf("GET %s ended at %s with %d, want %d", target, resp.Request.URL, resp.StatusCode, wantStatus)
+	if _, err := CodeFromRedirectURL("http://127.0.0.1:5000/callback?code=abc&state=other", req); err == nil {
+		t.Error("a pasted redirect with the wrong state was accepted")
+	}
+	if _, err := CodeFromRedirectURL("http://127.0.0.1:5000/callback?code=abc", AuthCodeRequest{}); err == nil {
+		t.Error("an empty expected state matched an absent one")
 	}
 }

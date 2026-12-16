@@ -26,32 +26,28 @@ type Session struct {
 	ExpiresAt    time.Time `json:"expires_at,omitempty"`
 	Issuer       string    `json:"issuer"`
 	ClientID     string    `json:"client_id"`
-	// TokenEndpoint is set for a provider whose endpoints were configured by
-	// the caller rather than discovered: there is no document to read them
-	// from again, so the session carries the one a refresh goes to. Empty
-	// means discover it from Issuer.
+	// TokenEndpoint is where a refresh goes when the provider was configured
+	// by hand. Empty means discover it from Issuer.
 	TokenEndpoint string `json:"token_endpoint,omitempty"`
 }
 
-// NewSession records a token from a login against the provider and client
-// that issued it.
-func NewSession(issuer, clientID string, token Token) Session {
-	return Session{
+// NewSession records the token of a login against p.
+//
+// A session from a provider the caller configured by hand carries that
+// provider's token endpoint, because there is no discovery document to read it
+// from again. A session from a discovered provider does not: its issuer is
+// asked afresh at each refresh, so an endpoint the issuer moves is followed.
+func (p Provider) NewSession(clientID string, token Token) Session {
+	s := Session{
 		AccessToken:  token.AccessToken,
 		RefreshToken: token.RefreshToken,
 		ExpiresAt:    token.ExpiresAt,
-		Issuer:       issuer,
+		Issuer:       p.Issuer,
 		ClientID:     clientID,
 	}
-}
-
-// NewSession records a token from a login against a provider the caller
-// configured by hand, one with no discovery document. Renew then refreshes at
-// this provider's token endpoint instead of looking for a document that does
-// not exist.
-func (p Provider) NewSession(clientID string, token Token) Session {
-	s := NewSession(p.Issuer, clientID, token)
-	s.TokenEndpoint = p.TokenEndpoint
+	if !p.discovered {
+		s.TokenEndpoint = p.TokenEndpoint
+	}
 	return s
 }
 
@@ -86,11 +82,11 @@ func (c *Client) Renew(ctx context.Context, s Session) (Session, error) {
 	if s.RefreshToken == "" {
 		return Session{}, fmt.Errorf("%w: no refresh token was issued", ErrSessionExpired)
 	}
-	provider, err := c.refreshProvider(ctx, s)
+	endpoint, err := c.refreshEndpoint(ctx, s)
 	if err != nil {
 		return Session{}, err
 	}
-	token, err := c.Refresh(ctx, provider, s.ClientID, s.RefreshToken)
+	token, err := c.refreshAt(ctx, endpoint, s.ClientID, s.RefreshToken)
 	if errors.Is(err, ErrRefreshRejected) {
 		return Session{}, fmt.Errorf("%w: %w", ErrSessionExpired, err)
 	}
@@ -109,12 +105,13 @@ func (c *Client) Renew(ctx context.Context, s Session) (Session, error) {
 	return renewed, nil
 }
 
-// refreshProvider is where a session's refresh token may be sent: the
+// refreshEndpoint is where a session's refresh token may be sent: the
 // endpoint the session was pinned to at login, or else whatever its issuer
 // publishes now.
-func (c *Client) refreshProvider(ctx context.Context, s Session) (Provider, error) {
-	if s.TokenEndpoint == "" {
-		return c.Discover(ctx, s.Issuer)
+func (c *Client) refreshEndpoint(ctx context.Context, s Session) (string, error) {
+	if s.TokenEndpoint != "" {
+		return s.TokenEndpoint, nil
 	}
-	return Provider{Issuer: s.Issuer, TokenEndpoint: s.TokenEndpoint}, nil
+	provider, err := c.Discover(ctx, s.Issuer)
+	return provider.TokenEndpoint, err
 }

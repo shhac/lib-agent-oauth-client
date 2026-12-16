@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -93,6 +94,10 @@ func (p Provider) AuthorizeURL(req AuthCodeRequest) (string, error) {
 		return "", errors.New("an authorization request needs a client ID, redirect URI, state and PKCE challenge")
 	}
 
+	// The person types their password into whatever this URL opens.
+	if err := requireSecure("authorization endpoint", p.AuthorizationEndpoint); err != nil {
+		return "", err
+	}
 	endpoint, err := url.Parse(p.AuthorizationEndpoint)
 	if err != nil {
 		return "", fmt.Errorf("parsing the authorization endpoint %q: %w", p.AuthorizationEndpoint, err)
@@ -126,7 +131,7 @@ func (c *Client) ExchangeCode(
 	if code == "" {
 		return Token{}, errors.New("no authorization code to exchange")
 	}
-	token, err := c.exchange(ctx, p, url.Values{
+	token, err := c.exchange(ctx, p.TokenEndpoint, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {req.RedirectURI},
@@ -137,4 +142,47 @@ func (c *Client) ExchangeCode(
 		return Token{}, fmt.Errorf("exchanging the authorization code: %w", err)
 	}
 	return token, nil
+}
+
+// CodeFromRedirectURL reads the code out of a redirect URL a person pasted
+// back, for hosts where the browser cannot reach this process's loopback port
+// (an SSH session, a container) and the provider offers no device grant. The
+// same checks apply as to a live redirect.
+func CodeFromRedirectURL(raw string, req AuthCodeRequest) (string, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("reading the pasted redirect URL: %w", err)
+	}
+	q := parsed.Query()
+	if !stateMatches(q, req.State) {
+		return "", errors.New("the pasted redirect does not belong to this login; start the login again")
+	}
+	return redirectCode(q, req)
+}
+
+func stateMatches(q url.Values, state string) bool {
+	return state != "" && subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(state)) == 1
+}
+
+// redirectCode reads a redirect whose state has already been matched.
+//
+// A provider that names itself in the redirect (RFC 9207 iss) must name the
+// issuer the login was started against: a mismatch is a code from somewhere
+// else, the mix-up attack that parameter exists to stop.
+func redirectCode(q url.Values, req AuthCodeRequest) (string, error) {
+	if iss := q.Get("iss"); iss != "" && req.Issuer != "" && !sameIssuer(iss, req.Issuer) {
+		return "", fmt.Errorf("the login redirect came from issuer %q, not %q", iss, req.Issuer)
+	}
+	if providerErr := q.Get("error"); providerErr != "" {
+		oauthErr := &Error{Code: providerErr, Description: q.Get("error_description")}
+		if providerErr == "access_denied" {
+			return "", fmt.Errorf("%w: %w", ErrDenied, oauthErr)
+		}
+		return "", fmt.Errorf("the identity provider refused the login: %w", oauthErr)
+	}
+	code := q.Get("code")
+	if code == "" {
+		return "", errors.New("the login redirect carried no authorization code")
+	}
+	return code, nil
 }

@@ -156,14 +156,14 @@ func (i *IDP) discovery(w http.ResponseWriter, r *http.Request) {
 	}
 	doc := map[string]any{
 		"issuer":                           issuer,
-		"token_endpoint":                   i.server.URL + "/token",
+		"token_endpoint":                   i.TokenEndpoint(),
 		"code_challenge_methods_supported": []string{"S256"},
 	}
 	if !i.OmitDeviceEndpoint {
 		doc["device_authorization_endpoint"] = i.server.URL + "/device"
 	}
 	if !i.OmitAuthorizeEndpoint {
-		doc["authorization_endpoint"] = i.server.URL + "/authorize"
+		doc["authorization_endpoint"] = i.AuthorizeEndpoint()
 	}
 	writeJSON(w, http.StatusOK, doc)
 }
@@ -210,34 +210,29 @@ func (i *IDP) token(w http.ResponseWriter, form url.Values) {
 	}
 
 	if i.TokenError != "" {
-		// 400 is what RFC 6749 specifies and what most providers send.
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": i.TokenError})
+		writeOAuthError(w, i.TokenError, "")
 		return
 	}
 	switch grant {
 	case "urn:ietf:params:oauth:grant-type:device_code":
 		if i.SlowDownPolls > 0 {
 			i.SlowDownPolls--
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "slow_down"})
+			writeOAuthError(w, "slow_down", "")
 			return
 		}
 		if i.PendingPolls > 0 {
 			i.PendingPolls--
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "authorization_pending"})
+			writeOAuthError(w, "authorization_pending", "")
 			return
 		}
 	case "authorization_code":
 		if reason := i.checkCode(form); reason != "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error": "invalid_grant", "error_description": reason,
-			})
+			writeOAuthError(w, "invalid_grant", reason)
 			return
 		}
 	case "refresh_token":
 		if i.RotateRefresh && !i.refreshValid(form.Get("refresh_token")) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{
-				"error": "invalid_grant", "error_description": "refresh token already used",
-			})
+			writeOAuthError(w, "invalid_grant", "refresh token already used")
 			return
 		}
 	}
@@ -289,6 +284,16 @@ func (i *IDP) writeToken(w http.ResponseWriter, grant string) {
 		body["expires_in"] = i.ExpiresIn
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+// writeOAuthError answers with 400, which is what RFC 6749 specifies and what
+// most providers send.
+func writeOAuthError(w http.ResponseWriter, code, description string) {
+	body := map[string]string{"error": code}
+	if description != "" {
+		body["error_description"] = description
+	}
+	writeJSON(w, http.StatusBadRequest, body)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

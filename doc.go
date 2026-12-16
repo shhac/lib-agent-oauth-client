@@ -12,12 +12,15 @@
 //     code grant with PKCE ([Provider.AuthorizeURL], [Client.ExchangeCode],
 //     with a loopback redirect listener from [Listen]), and [Client.Refresh].
 //   - Session: [Session] is what a login leaves behind, and [Client.Renew]
-//     refreshes one, at the issuer's discovered token endpoint or at the one
-//     a hand-configured [Provider] pinned with [Provider.NewSession].
+//     refreshes one. [Provider.NewSession] makes it: for a provider written
+//     out by hand, which has no discovery document to consult again, the
+//     session carries the token endpoint.
 //   - Persistence: a [Store] keeps a session between processes
 //     ([KeyringStore], [FileStore]), and [TokenSource] hands out a current
 //     access token, refreshing under a cross-process lock so concurrent
-//     invocations do not race a rotating refresh token.
+//     invocations do not race a rotating refresh token. Logins and logouts
+//     take the same lock ([TokenSource.Save], [TokenSource.Delete],
+//     [TokenSource.Locked]).
 //
 // Logging in is always an explicit act. Nothing here prompts: a session that
 // cannot be renewed without a person is reported as [ErrSessionExpired] or

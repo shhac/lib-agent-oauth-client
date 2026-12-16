@@ -73,7 +73,18 @@ func (e *Error) Error() string {
 	return e.Code + ": " + e.Description
 }
 
+// postForm is the one door for a request that carries a credential: a
+// device code, an authorization code, a refresh token. Two rules hold for
+// every such request, wherever the endpoint came from — a discovery document,
+// a Provider written by hand, or a session read back from storage.
+//
+// The endpoint is https, or loopback. And a redirect is refused: net/http
+// replays the body of a POST on a 307 or 308, so following one would hand the
+// credential to whatever host the redirect names.
 func (c *Client) postForm(ctx context.Context, endpoint string, form url.Values, out any) error {
+	if err := requireSecure("endpoint", endpoint); err != nil {
+		return err
+	}
 	req, err := http.NewRequestWithContext(
 		ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -81,31 +92,19 @@ func (c *Client) postForm(ctx context.Context, endpoint string, form url.Values,
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	return c.send(c.withoutRedirects(), req, out)
+
+	strict := *c.httpClient()
+	strict.CheckRedirect = func(*http.Request, []*http.Request) error { return ErrRedirected }
+	return send(&strict, req, out)
 }
 
 // ErrRedirected: an endpoint that takes credentials answered with a redirect.
 var ErrRedirected = errors.New("the identity provider redirected a request that carries credentials")
 
-// withoutRedirects is the HTTP client for requests whose body is a secret.
-// net/http replays the body of a POST on a 307 or 308, so following one would
-// hand a refresh token, a device code or an authorization code to whatever
-// host the redirect names.
-func (c *Client) withoutRedirects() *http.Client {
-	strict := *c.httpClient()
-	strict.CheckRedirect = func(*http.Request, []*http.Request) error { return ErrRedirected }
-	return &strict
-}
-
-// do sends the request and decodes the response, turning an OAuth error
+// send does the request and decodes the response, turning an OAuth error
 // response into an *Error whichever status code carries it — providers use both
-// 400 and 200 for authorization_pending in practice. A nil out accepts any
-// successful body, for endpoints such as revocation that return none.
-func (c *Client) do(req *http.Request, out any) error {
-	return c.send(c.httpClient(), req, out)
-}
-
-func (c *Client) send(client *http.Client, req *http.Request, out any) error {
+// 400 and 200 for authorization_pending in practice.
+func send(client *http.Client, req *http.Request, out any) error {
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -128,9 +127,6 @@ func (c *Client) send(client *http.Client, req *http.Request, out any) error {
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return fmt.Errorf("%s returned %s", req.URL, resp.Status)
-	}
-	if out == nil {
-		return nil
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("decoding the response from %q: %w", req.URL, err)
